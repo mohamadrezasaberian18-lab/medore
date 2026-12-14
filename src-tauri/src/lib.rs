@@ -195,6 +195,7 @@ pub fn run() {
             commands::ui_player,
             commands::ui_fullscreen,
             commands::ui_pip,
+            commands::ui_pip_drag,
             commands::ui_on_top,
             commands::ui_window,
             commands::reveal,
@@ -229,7 +230,9 @@ pub fn run() {
                 let st = h2.state::<AppState>();
                 match e {
                     WindowEvent::Resized(size) => {
-                        st.ui.sync();
+                        if size.width > 0 && size.height > 0 {
+                            st.ui.sync();
+                        }
                         if size.width == 0 && size.height == 0 && st.settings.bool("playback.pause_on_minimize") {
                             if let Some(p) = st.player.clone() {
                                 std::thread::spawn(move || {
@@ -238,7 +241,8 @@ pub fn run() {
                             }
                         }
                     }
-                    WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => st.ui.sync(),
+                    WindowEvent::Moved(_) => st.ui.sync_overlay_only(),
+                    WindowEvent::ScaleFactorChanged { .. } => st.ui.sync(),
                     WindowEvent::CloseRequested { .. } => save_window(&h2),
                     WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                         let _ = h2.emit("app://dropped", paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>());

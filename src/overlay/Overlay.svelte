@@ -26,15 +26,24 @@
   let visible = $state(true);
   let overControls = $state(false);
   let scrubbing = $state(false);
+  let draggingPip = $state(false);
+  let pipDragInFlight = false;
+  let pipDragQueued = false;
   let panel = $state<null | "queue" | "info">(null);
   let help = $state(false);
   let osdText = $state("");
   let osdKey = $state(0);
   let flash = $state<null | { icon: string; k: number }>(null);
+  let seekRipple = $state<null | { side: "left" | "right"; total: number; k: number }>(null);
   let upNextDismissed = $state(false);
   let hideTimer: any = 0;
   let clickTimer: any = 0;
   let osdTimer: any = 0;
+  let seekTimer: any = 0;
+  let lastTapAt = 0;
+  let lastTapZone: "left" | "center" | "right" = "center";
+  let seekStreak: null | { side: "left" | "right"; total: number; at: number } = null;
+  let stageEl: HTMLDivElement;
   let bottomEl: HTMLDivElement;
 
   const timeout = $derived(Number(settings.v["appearance.controls_timeout"] ?? 2.5) * 1000);
@@ -68,11 +77,58 @@
     hideTimer = setTimeout(maybeHide, timeout);
   }
   function maybeHide() {
-    if (P.paused || overControls || scrubbing || ui.menu || panel || help || ui.link) {
+    if (P.paused || overControls || scrubbing || draggingPip || ui.menu || panel || help || ui.link) {
       hideTimer = setTimeout(maybeHide, timeout);
       return;
     }
     visible = false;
+  }
+
+  function flushPipMove() {
+    if (!draggingPip || pipDragInFlight) return;
+    pipDragInFlight = true;
+    pipDragQueued = false;
+    api.uiPipDrag("move").catch(() => {}).finally(() => {
+      pipDragInFlight = false;
+      if (pipDragQueued && draggingPip) flushPipMove();
+    });
+  }
+
+  function startPipDrag(e: PointerEvent) {
+    if (!player.pip || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch {}
+    draggingPip = true;
+    pipDragInFlight = true;
+    pipDragQueued = false;
+    poke();
+    api.uiPipDrag("start").catch(() => {}).finally(() => {
+      pipDragInFlight = false;
+      if (pipDragQueued && draggingPip) flushPipMove();
+    });
+  }
+
+  function movePipDrag(e: PointerEvent) {
+    if (!draggingPip) return;
+    e.stopPropagation();
+    if (pipDragInFlight) {
+      pipDragQueued = true;
+      return;
+    }
+    flushPipMove();
+  }
+
+  function endPipDrag(e: PointerEvent) {
+    if (!draggingPip) return;
+    e.stopPropagation();
+    try {
+      const el = e.currentTarget as HTMLElement;
+      if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    } catch {}
+    draggingPip = false;
+    pipDragQueued = false;
+    api.uiPipDrag("end").catch(() => {});
   }
 
   function osd(text: string) {
@@ -82,23 +138,69 @@
     osdTimer = setTimeout(() => (osdText = ""), 900);
   }
 
+  const SEEK_TAP_SEC = 10;
+
+  function tapZone(e: MouseEvent): "left" | "center" | "right" {
+    if (player.pip || P.duration <= 0 || !stageEl) return "center";
+    const r = stageEl.getBoundingClientRect();
+    if (r.width <= 0) return "center";
+    const rel = (e.clientX - r.left) / r.width;
+    if (rel < 0.3) return "left";
+    if (rel > 0.7) return "right";
+    return "center";
+  }
+
+  function triggerEdgeSeek(side: "left" | "right", delta: number) {
+    act.seekBy(delta);
+    poke();
+    const total = (seekStreak?.side === side ? seekStreak.total : 0) + delta;
+    seekStreak = { side, total, at: performance.now() };
+    seekRipple = { side, total, k: Date.now() + Math.random() };
+    clearTimeout(seekTimer);
+    seekTimer = setTimeout(() => {
+      seekStreak = null;
+      seekRipple = null;
+    }, 750);
+  }
+
   function stageClick(e: MouseEvent) {
     if (e.button !== 0) return;
-    if (ui.menu) return;
+    if (ui.menu || ui.link || help) return;
     if (panel) {
       panel = null;
       return;
     }
+    const zone = tapZone(e);
+    const now = performance.now();
+
+    // Multi-tap continuation on the same edge seeks immediately without pausing
+    if (zone !== "center" && seekStreak && seekStreak.side === zone && now - seekStreak.at <= 700) {
+      clearTimeout(clickTimer);
+      triggerEdgeSeek(zone, zone === "right" ? SEEK_TAP_SEC : -SEEK_TAP_SEC);
+      return;
+    }
+
+    // Double-click / double-tap: edges seek ±10s, center toggles fullscreen
+    if (now - lastTapAt <= 280 && zone === lastTapZone) {
+      clearTimeout(clickTimer);
+      lastTapAt = 0;
+      if (zone === "center") {
+        if (settings.v["playback.double_click_fullscreen"] !== false) act.fullscreen();
+      } else {
+        triggerEdgeSeek(zone, zone === "right" ? SEEK_TAP_SEC : -SEEK_TAP_SEC);
+      }
+      return;
+    }
+
+    lastTapAt = now;
+    lastTapZone = zone;
+    poke();
     if (!settings.v["playback.click_to_pause"]) return;
     clearTimeout(clickTimer);
     clickTimer = setTimeout(() => {
       act.togglePause();
       flash = { icon: P.paused ? "play" : "pause", k: Date.now() };
-    }, 230);
-  }
-  function stageDbl() {
-    clearTimeout(clickTimer);
-    if (settings.v["playback.double_click_fullscreen"] !== false) act.fullscreen();
+    }, 240);
   }
   function hosts() {
     return {
@@ -184,6 +286,11 @@
     // a new file: show the controls briefly and reset the up-next card
     void P.path;
     upNextDismissed = false;
+    clearTimeout(clickTimer);
+    clearTimeout(seekTimer);
+    lastTapAt = 0;
+    seekStreak = null;
+    seekRipple = null;
     poke();
   });
 
@@ -191,10 +298,20 @@
     if (P.paused) poke();
   });
 
+  $effect(() => {
+    if (!player.pip) {
+      draggingPip = false;
+      pipDragQueued = false;
+    }
+  });
+
   onMount(() => {
     poke();
     // Ctrl+U pressed while the library window had the keyboard
-    on("app://open-link", () => openLinkDialog());
+    on("app://open-link", () => {
+      openLinkDialog();
+      api.uiWindow("focus").catch(() => {});
+    });
     onPlayerEvent((ev) => {
       if (ev.type === "file-loaded") poke();
       if (ev.type === "resumed") {
@@ -224,6 +341,10 @@
       }
     });
     return () => {
+      clearTimeout(clickTimer);
+      clearTimeout(seekTimer);
+      clearTimeout(hideTimer);
+      clearTimeout(osdTimer);
       un.then((f) => f());
     };
   });
@@ -249,14 +370,14 @@
   class:idle
   class:pip={player.pip}
   class:panel-open={!!panel}
+  bind:this={stageEl}
   role="application"
   aria-label={t("Player")}
   onclick={stageClick}
-  ondblclick={stageDbl}
   oncontextmenu={context}
   onwheel={wheel}
 >
-  {#if !P.hasVideo && !P.albumArt && !P.idle}
+  {#if !P.hasVideo && !P.albumArt && !P.idle && !player.loading && !player.error && P.tracks.length > 0}
     <div class="audio-only" in:fade={{ duration: 200 }}>
       {#if item?.thumb}
         <div class="art" style:background-image={`url("${fileSrc(item.thumb)}")`}></div>
@@ -291,6 +412,25 @@
     {/if}
   {/key}
 
+  {#key seekRipple?.k}
+    {#if seekRipple}
+      <div class="seek-zone {seekRipple.side}" aria-hidden="true">
+        <div class="seek-pill">
+          <div class="chevrons">
+            {#if seekRipple.side === "left"}
+              <Icon name="chevron-left" size={22} mirror={false} />
+              <Icon name="chevron-left" size={22} mirror={false} />
+            {:else}
+              <Icon name="chevron-right" size={22} mirror={false} />
+              <Icon name="chevron-right" size={22} mirror={false} />
+            {/if}
+          </div>
+          <span class="num" dir="ltr">{seekRipple.total > 0 ? `+${num(seekRipple.total)}s` : `−${num(Math.abs(seekRipple.total))}s`}</span>
+        </div>
+      </div>
+    {/if}
+  {/key}
+
   {#key osdKey}
     {#if osdText}
       <div class="osd num" out:fade={{ duration: 200 }}>{osdText}</div>
@@ -307,6 +447,20 @@
     <div class="spacer"></div>
     {#if !player.pip}
       <button class="icon-btn big" title={t("Picture in picture") + " (P)"} onclick={() => act.pip()}><Icon name="picture-in-picture-2" size={20} /></button>
+    {:else}
+      <button
+        class="icon-btn big pip-drag"
+        class:dragging={draggingPip}
+        title={t("Drag to move")}
+        aria-label={t("Drag to move")}
+        onpointerdown={startPipDrag}
+        onpointermove={movePipDrag}
+        onpointerup={endPipDrag}
+        onpointercancel={endPipDrag}
+        onlostpointercapture={endPipDrag}
+      >
+        <Icon name="grip-vertical" size={18} />
+      </button>
     {/if}
     <button class="icon-btn big" title={t("More")} aria-haspopup="menu" onclick={more}><Icon name="ellipsis" size={22} /></button>
   </div>
@@ -397,6 +551,7 @@
     position: fixed;
     inset: 0;
     overflow: hidden;
+    touch-action: manipulation;
     /* almost-invisible fill keeps every pixel hit-testable */
     background: rgba(0, 0, 0, 0.004);
   }
@@ -547,6 +702,62 @@
       transform: scale(1.25);
     }
   }
+  .seek-zone {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 32%;
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+    animation: seek-fade 680ms var(--ease) forwards;
+  }
+  .seek-zone.left {
+    left: 0;
+    background: radial-gradient(circle at 20% 50%, rgba(255, 255, 255, 0.14), transparent 72%);
+  }
+  .seek-zone.right {
+    right: 0;
+    background: radial-gradient(circle at 80% 50%, rgba(255, 255, 255, 0.14), transparent 72%);
+  }
+  .seek-pill {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 12px 18px;
+    border-radius: 16px;
+    background: rgba(0, 0, 0, 0.58);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 600;
+    animation: seek-pop 520ms var(--ease) forwards;
+  }
+  .chevrons {
+    display: flex;
+    align-items: center;
+    direction: ltr;
+  }
+  .chevrons :global(svg:nth-child(2)) {
+    margin-left: -12px;
+  }
+  @keyframes seek-fade {
+    0% { opacity: 0; }
+    20% { opacity: 1; }
+    100% { opacity: 0; }
+  }
+  @keyframes seek-pop {
+    from { transform: scale(0.92); }
+    to { transform: scale(1); }
+  }
+  :global(:root.reduce-motion) .seek-pill {
+    animation: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(:root:not(.motion-on)) .seek-pill {
+      animation: none;
+    }
+  }
   .osd {
     position: absolute;
     top: 76px;
@@ -679,10 +890,29 @@
   }
   .panel-wrap > :global(*) {
     pointer-events: auto;
+    touch-action: pan-y;
   }
   /* picture in picture: just the essentials */
+  .stage.pip {
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
   .pip .top {
+    gap: 2px;
     padding: 8px 8px 24px;
+  }
+  .pip .top .icon-btn.big {
+    width: 34px;
+    height: 34px;
+  }
+  .pip-drag {
+    cursor: grab;
+    touch-action: none;
+  }
+  .pip-drag.dragging {
+    cursor: grabbing;
+    background: rgba(255, 255, 255, 0.18);
+    color: #fff;
   }
   .pip .title {
     font-size: 13px;
